@@ -1,0 +1,963 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>همسة - تطبيق الدردشة</title>
+    <!-- Tailwind CSS for modern and responsive styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide icons for clean icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        /* Custom CSS for a dark, immersive look */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #1a1a2e; /* Dark theme background */
+            color: #f0f0f0;
+            margin: 0;
+            padding: 0;
+            display: flex;
+            justify-content: center;
+            align-items: flex-start;
+            min-height: 100vh;
+        }
+
+        /* Styling for the main chat container */
+        .chat-container {
+            width: 100%;
+            max-width: 420px;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            background-color: #16213e;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+            position: relative;
+        }
+
+        /* Header styling */
+        .header {
+            background-color: #0f3460;
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+        }
+
+        /* Tab bar styling */
+        .tab-bar button {
+            transition: all 0.3s ease;
+            color: #a7a7a7;
+            border-bottom: 3px solid transparent;
+        }
+        .tab-bar button.active {
+            color: #99ffff; /* Aqua bright color for active state */
+            border-bottom-color: #99ffff;
+        }
+
+        /* Message bubble styling */
+        .message-bubble {
+            max-width: 85%;
+            padding: 8px 12px;
+            border-radius: 18px;
+            margin-bottom: 8px;
+            line-height: 1.4;
+        }
+
+        .message-bubble.self {
+            background-color: #27496d; /* Dark blue for self */
+            align-self: flex-end;
+            border-bottom-left-radius: 4px;
+        }
+
+        .message-bubble.other {
+            background-color: #4e8098; /* Muted blue for others */
+            align-self: flex-start;
+            border-bottom-right-radius: 4px;
+        }
+
+        /* Input field styling */
+        .message-input {
+            border: none;
+            outline: none;
+            background-color: #1a2a4b;
+            color: #f0f0f0;
+            padding: 10px;
+            border-radius: 20px;
+        }
+        
+        /* Scrollbar styling for chat area */
+        .chat-area::-webkit-scrollbar {
+            width: 6px;
+        }
+        .chat-area::-webkit-scrollbar-track {
+            background: #16213e;
+        }
+        .chat-area::-webkit-scrollbar-thumb {
+            background: #0f3460;
+            border-radius: 3px;
+        }
+        .chat-area::-webkit-scrollbar-thumb:hover {
+            background: #1a4d8c;
+        }
+        
+        /* Modal backdrop and content */
+        .modal-backdrop {
+            background-color: rgba(0, 0, 0, 0.7);
+            z-index: 50;
+        }
+
+        /* Loading Spinner */
+        .spinner {
+            border: 4px solid rgba(255, 255, 255, 0.3);
+            border-top: 4px solid #99ffff;
+            border-radius: 50%;
+            width: 30px;
+            height: 30px;
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+
+    </style>
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { 
+            getFirestore, 
+            doc, 
+            getDoc, 
+            setDoc, 
+            addDoc, 
+            onSnapshot, 
+            collection, 
+            query, 
+            where, 
+            orderBy, 
+            serverTimestamp,
+            updateDoc,
+            arrayUnion,
+            arrayRemove
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global Firebase variables
+        let app;
+        let db;
+        let auth;
+        let userId = null;
+        let userProfile = { username: 'مستخدم جديد', friends: [] };
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        
+        // --- Firestore Paths ---
+        // Public (Global Chat) Path: /artifacts/{appId}/public/data/globalMessages/{messageId}
+        const getGlobalCollectionRef = () => collection(db, 'artifacts', appId, 'public', 'data', 'globalMessages');
+        // Private Profile Path: /artifacts/{appId}/users/{userId}/profile/data
+        const getProfileDocRef = (uid) => doc(db, 'artifacts', appId, 'users', uid, 'profile', 'data');
+        // Private Friends List Path: /artifacts/{appId}/users/{userId}/friends/list
+        const getFriendsDocRef = (uid) => doc(db, 'artifacts', appId, 'users', uid, 'friends', 'list');
+        // Private Chat Path: /artifacts/{appId}/users/{userId}/chats/{otherUserId}
+        const getChatCollectionRef = (user1Id, user2Id) => {
+            // Standardize chat room ID to prevent duplicates (e.g., A_B or B_A always results in A_B)
+            const chatRoomId = [user1Id, user2Id].sort().join('_');
+            return collection(db, 'artifacts', appId, 'public', 'data', 'privateChats', chatRoomId, 'messages');
+        };
+        // Public User Search Path: /artifacts/{appId}/public/data/userIndex/{userId}
+        const getUserIndexDocRef = (uid) => doc(db, 'artifacts', appId, 'public', 'data', 'userIndex', uid);
+
+        // --- Utility Functions ---
+
+        /** Logs a message to the console with a timestamp. */
+        const log = (message, type = 'log') => {
+            const timestamp = new Date().toLocaleTimeString('ar-EG');
+            console[type](`[${timestamp}] ${message}`);
+        };
+
+        /** Displays a custom UI message instead of alert(). */
+        const displayMessage = (message, isError = false) => {
+            const messageBox = document.getElementById('ui-message-box');
+            const messageText = document.getElementById('ui-message-text');
+            messageText.textContent = message;
+            messageBox.className = `fixed top-0 left-1/2 transform -translate-x-1/2 mt-4 p-3 rounded-xl shadow-lg transition-all duration-300 ${isError ? 'bg-red-600' : 'bg-green-600'} text-white opacity-0 pointer-events-none`;
+            
+            // Show message
+            setTimeout(() => {
+                messageBox.classList.remove('opacity-0');
+                messageBox.classList.add('opacity-100');
+            }, 50);
+
+            // Hide message after 4 seconds
+            setTimeout(() => {
+                messageBox.classList.remove('opacity-100');
+                messageBox.classList.add('opacity-0');
+                setTimeout(() => messageText.textContent = '', 300); // Clear content after transition
+            }, 4000);
+        };
+        
+        /** Shows the loading spinner for an element */
+        const showLoading = (elementId) => {
+            const element = document.getElementById(elementId);
+            if (element) {
+                element.innerHTML = '<div class="spinner mx-auto my-4"></div>';
+            }
+        };
+
+        /** Hides the loading spinner for an element */
+        const hideLoading = (elementId, content) => {
+            const element = document.getElementById(elementId);
+            if (element) {
+                element.innerHTML = content;
+            }
+        };
+
+        // --- Core Firebase Initialization and Auth ---
+
+        /** Initializes Firebase and handles custom token authentication. */
+        const initializeFirebase = async () => {
+            try {
+                // Set Firestore log level for debugging
+                setLogLevel('debug');
+                
+                // Get Firebase config from global environment variable
+                const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+
+                if (Object.keys(firebaseConfig).length === 0) {
+                    throw new Error("Firebase configuration not found.");
+                }
+
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                const token = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+                // Sign in with custom token if available, otherwise sign in anonymously
+                if (token) {
+                    await signInWithCustomToken(auth, token);
+                    log("Signed in with custom token.");
+                } else {
+                    await signInAnonymously(auth);
+                    log("Signed in anonymously.");
+                }
+
+            } catch (error) {
+                console.error("Firebase Initialization Error:", error);
+                displayMessage(`فشل تهيئة Firebase: ${error.message}`, true);
+            }
+        };
+
+        /** Sets up listener for authentication state changes. */
+        const setupAuthStateListener = () => {
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    userId = user.uid;
+                    log(`Authentication state changed. User ID: ${userId}`);
+                    await loadUserProfile();
+                    // Start listeners only after auth is confirmed
+                    setupAllListeners();
+                } else {
+                    userId = null;
+                    log("User logged out or session ended.");
+                }
+                document.getElementById('user-id-display').textContent = userId || 'غير متصل';
+            });
+        };
+
+        // --- User Profile and Indexing ---
+
+        /** Loads user profile from Firestore or creates a new one. */
+        const loadUserProfile = async () => {
+            showLoading('loading-screen');
+            try {
+                const profileRef = getProfileDocRef(userId);
+                const docSnap = await getDoc(profileRef);
+
+                if (docSnap.exists()) {
+                    userProfile = docSnap.data();
+                    log(`Profile loaded for: ${userProfile.username}`);
+                } else {
+                    // Create a new profile if it doesn't exist
+                    const defaultUsername = `مستخدم_${userId.substring(0, 4)}`;
+                    userProfile = {
+                        username: defaultUsername,
+                        userId: userId, // Store userId explicitly in profile
+                        friends: [],
+                        friendRequests: [],
+                        createdAt: serverTimestamp()
+                    };
+                    await setDoc(profileRef, userProfile);
+                    log("New profile created and saved.");
+                }
+                
+                // Always ensure the user is indexed for search purposes
+                await indexUserForSearch();
+
+                // Load friend list data structure (handles friend requests)
+                await loadFriendList();
+                
+                updateUIProfile();
+
+            } catch (e) {
+                console.error("Error loading/creating profile:", e);
+                displayMessage("خطأ في تحميل ملف المستخدم.", true);
+            } finally {
+                // Ensure main UI is visible
+                document.getElementById('loading-screen').classList.add('hidden');
+                document.getElementById('main-app').classList.remove('hidden');
+            }
+        };
+        
+        /** Indexes the user's ID and username in a public collection for easy search. */
+        const indexUserForSearch = async () => {
+            try {
+                const userIndexRef = getUserIndexDocRef(userId);
+                const indexData = {
+                    username: userProfile.username,
+                    userId: userId,
+                };
+                // Use setDoc with merge to prevent overwriting existing data, but ensure index exists
+                await setDoc(userIndexRef, indexData, { merge: true });
+                log(`User indexed for search: ${userProfile.username}`);
+            } catch (e) {
+                console.error("Error indexing user for search:", e);
+                // Non-critical error, display a notice
+                displayMessage("تحذير: فشل في فهرسة المستخدم للبحث.", false);
+            }
+        };
+
+        /** Updates the UI elements based on the loaded user profile. */
+        const updateUIProfile = () => {
+            document.getElementById('current-username-display').textContent = userProfile.username;
+            document.getElementById('user-id-profile-field').textContent = userId;
+            document.getElementById('new-username-input').value = userProfile.username;
+        };
+
+        /** Handles saving the new username. */
+        window.saveUsername = async () => {
+            const newUsername = document.getElementById('new-username-input').value.trim();
+            if (newUsername.length < 3) {
+                displayMessage("يجب أن يكون الاسم المستعار 3 أحرف على الأقل.", true);
+                return;
+            }
+
+            try {
+                const profileRef = getProfileDocRef(userId);
+                await updateDoc(profileRef, { username: newUsername });
+                
+                // Update local profile and index
+                userProfile.username = newUsername;
+                await indexUserForSearch();
+                
+                updateUIProfile();
+                displayMessage("تم حفظ الاسم المستعار بنجاح.");
+                
+            } catch (e) {
+                console.error("Error saving username:", e);
+                displayMessage("خطأ في حفظ الاسم المستعار. حاول مرة أخرى.", true);
+            }
+        };
+
+        // --- Friend Management (Requests and List) ---
+        
+        let friendListData = { friends: [], requestsSent: [], requestsReceived: [] };
+
+        /** Loads the friends data structure or creates it if it doesn't exist. */
+        const loadFriendList = async () => {
+            try {
+                const friendsRef = getFriendsDocRef(userId);
+                const docSnap = await getDoc(friendsRef);
+
+                if (docSnap.exists()) {
+                    friendListData = docSnap.data();
+                } else {
+                    friendListData = { friends: [], requestsSent: [], requestsReceived: [] };
+                    await setDoc(friendsRef, friendListData);
+                }
+                log("Friend list loaded/created.");
+            } catch (e) {
+                console.error("Error loading friend list:", e);
+                displayMessage("خطأ في تحميل قائمة الأصدقاء.", true);
+            }
+        };
+
+        /** Sets up real-time listener for the user's friend list and requests. */
+        const setupFriendListListener = () => {
+            const friendsRef = getFriendsDocRef(userId);
+            onSnapshot(friendsRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    friendListData = docSnap.data();
+                    log("Friend list updated in real-time.");
+                    renderFriendsList();
+                }
+            }, (error) => {
+                console.error("Friend List Snapshot Error:", error);
+                displayMessage("فشل في تحديث قائمة الأصدقاء في الوقت الفعلي.", true);
+            });
+        };
+
+        /** Handles sending a friend request. */
+        window.sendFriendRequest = async () => {
+            const targetUserId = document.getElementById('add-friend-input').value.trim();
+            document.getElementById('add-friend-input').value = '';
+
+            if (!targetUserId || targetUserId === userId) {
+                displayMessage("لا يمكنك إضافة نفسك أو ترك الحقل فارغاً.", true);
+                return;
+            }
+
+            try {
+                // 1. Check if the target user exists (via the public index)
+                const targetIndexRef = getUserIndexDocRef(targetUserId);
+                const targetIndexSnap = await getDoc(targetIndexRef);
+
+                if (!targetIndexSnap.exists()) {
+                    displayMessage("عفواً، لم يتم العثور على هذا المستخدم (User ID).", true);
+                    return;
+                }
+                
+                const targetUsername = targetIndexSnap.data().username;
+
+                // 2. Check current status (already friend or request sent/received)
+                if (friendListData.friends.some(f => f.userId === targetUserId)) {
+                    displayMessage(`${targetUsername} هو صديق بالفعل.`, false);
+                    return;
+                }
+                if (friendListData.requestsSent.some(r => r.userId === targetUserId)) {
+                    displayMessage(`تم إرسال طلب صداقة سابقاً إلى ${targetUsername}.`, false);
+                    return;
+                }
+                if (friendListData.requestsReceived.some(r => r.userId === targetUserId)) {
+                    // If the other user has already sent a request, accept it instead of sending a new one
+                    displayMessage(`لقد أرسل لك ${targetUsername} طلباً بالفعل. يتم القبول تلقائياً...`, false);
+                    await acceptFriendRequest(targetUserId, targetUsername);
+                    return;
+                }
+
+
+                // 3. Update sender's (current user's) list (requestsSent)
+                const senderRef = getFriendsDocRef(userId);
+                await updateDoc(senderRef, {
+                    requestsSent: arrayUnion({ userId: targetUserId, username: targetUsername, timestamp: serverTimestamp() })
+                });
+
+                // 4. Update receiver's list (requestsReceived)
+                const receiverRef = getFriendsDocRef(targetUserId);
+                await updateDoc(receiverRef, {
+                    requestsReceived: arrayUnion({ userId: userId, username: userProfile.username, timestamp: serverTimestamp() })
+                });
+
+                displayMessage(`تم إرسال طلب الصداقة إلى ${targetUsername}.`);
+
+            } catch (e) {
+                console.error("Error sending friend request:", e);
+                displayMessage("فشل إرسال طلب الصداقة.", true);
+            }
+        };
+
+        /** Handles accepting a friend request. */
+        const acceptFriendRequest = async (targetUserId, targetUsername) => {
+            try {
+                // Prepare friend objects
+                const myFriendObj = { userId: targetUserId, username: targetUsername, addedAt: serverTimestamp() };
+                const theirFriendObj = { userId: userId, username: userProfile.username, addedAt: serverTimestamp() };
+
+                // 1. Update MY (current user's) list
+                const myRef = getFriendsDocRef(userId);
+                await updateDoc(myRef, {
+                    friends: arrayUnion(myFriendObj),
+                    requestsReceived: arrayRemove(friendListData.requestsReceived.find(r => r.userId === targetUserId)) // Remove from pending
+                });
+
+                // 2. Update THEIR (target user's) list
+                const theirRef = getFriendsDocRef(targetUserId);
+                // Remove from requestsSent for them, and add to friends list
+                await updateDoc(theirRef, {
+                    friends: arrayUnion(theirFriendObj),
+                    requestsSent: arrayRemove(friendListData.requestsSent.find(r => r.userId === userId)) // Remove from pending (if applicable)
+                });
+
+                // Check if they had a pending request from me (only if I accept a request they sent)
+                if (friendListData.requestsReceived.some(r => r.userId === targetUserId)) {
+                    // No need to remove from requestsSent on my side as it was never sent.
+                } else {
+                    // This block runs if I accepted a request they sent, AND they had a request I sent to them (less common but possible collision)
+                    await updateDoc(theirRef, {
+                        requestsReceived: arrayRemove(friendListData.requestsReceived.find(r => r.userId === userId)) 
+                    });
+                }
+                
+
+                displayMessage(`أنت و ${targetUsername} أصبحتم أصدقاء الآن!`);
+            } catch (e) {
+                console.error("Error accepting friend request:", e);
+                displayMessage("فشل في قبول طلب الصداقة.", true);
+            }
+        };
+
+        /** Handles declining a friend request. */
+        const declineFriendRequest = async (targetUserId) => {
+             try {
+                // 1. Update MY (current user's) list: remove from requestsReceived
+                const myRef = getFriendsDocRef(userId);
+                await updateDoc(myRef, {
+                    requestsReceived: arrayRemove(friendListData.requestsReceived.find(r => r.userId === targetUserId))
+                });
+
+                // 2. Update THEIR (target user's) list: remove from requestsSent
+                const theirRef = getFriendsDocRef(targetUserId);
+                await updateDoc(theirRef, {
+                    requestsSent: arrayRemove(friendListData.requestsSent.find(r => r.userId === userId))
+                });
+
+                displayMessage("تم رفض طلب الصداقة بنجاح.");
+            } catch (e) {
+                console.error("Error declining friend request:", e);
+                displayMessage("فشل في رفض طلب الصداقة.", true);
+            }
+        };
+
+
+        /** Renders the friends list UI and requests UI. */
+        const renderFriendsList = () => {
+            const friendsListEl = document.getElementById('friends-list-container');
+            const requestsReceivedEl = document.getElementById('requests-received-container');
+            
+            friendsListEl.innerHTML = '';
+            requestsReceivedEl.innerHTML = '';
+
+            // --- Render Received Requests ---
+            if (friendListData.requestsReceived && friendListData.requestsReceived.length > 0) {
+                requestsReceivedEl.innerHTML = `<h3 class="text-lg font-semibold text-red-400 mb-3 mt-4 border-b border-red-800 pb-1">طلبات الصداقة الواردة (${friendListData.requestsReceived.length})</h3>`;
+                friendListData.requestsReceived.forEach(req => {
+                    const reqEl = document.createElement('div');
+                    reqEl.className = 'flex justify-between items-center bg-[#27496d] p-3 rounded-xl mb-2 shadow-md';
+                    reqEl.innerHTML = `
+                        <div class="flex flex-col">
+                            <span class="font-bold text-lg">${req.username}</span>
+                            <span class="text-xs text-gray-400">${req.userId}</span>
+                        </div>
+                        <div class="flex space-x-2 space-x-reverse">
+                            <button onclick="acceptFriendRequest('${req.userId}', '${req.username}')" class="text-green-400 hover:text-green-300 transition duration-150">
+                                ${lucide.createIcons()['check'].toSvg({ width: 20, height: 20 })}
+                            </button>
+                            <button onclick="declineFriendRequest('${req.userId}')" class="text-red-400 hover:text-red-300 transition duration-150">
+                                ${lucide.createIcons()['x'].toSvg({ width: 20, height: 20 })}
+                            </button>
+                        </div>
+                    `;
+                    requestsReceivedEl.appendChild(reqEl);
+                });
+            } else {
+                 requestsReceivedEl.innerHTML = `<p class="text-gray-500 mt-4">لا توجد طلبات صداقة واردة.</p>`;
+            }
+
+            // --- Render Friends List ---
+            if (friendListData.friends && friendListData.friends.length > 0) {
+                friendListData.friends.forEach(friend => {
+                    const friendEl = document.createElement('div');
+                    friendEl.className = 'flex justify-between items-center bg-[#0f3460] p-3 rounded-xl mb-2 cursor-pointer hover:bg-[#1a4d8c] transition duration-200 shadow-md';
+                    friendEl.innerHTML = `
+                        <div onclick="window.startPrivateChat('${friend.userId}', '${friend.username}')" class="flex flex-col flex-grow">
+                            <span class="font-bold text-lg">${friend.username}</span>
+                            <span class="text-xs text-gray-400">ID: ${friend.userId}</span>
+                        </div>
+                        <!-- You can add a delete friend button here if needed -->
+                    `;
+                    friendsListEl.appendChild(friendEl);
+                });
+            } else {
+                friendsListEl.innerHTML = `<p class="text-gray-500 mt-4">ليس لديك أصدقاء بعد. ابدأ بإضافة شخص ما باستخدام الـ User ID الخاص به.</p>`;
+            }
+        };
+        
+        // Expose functions globally for HTML buttons
+        window.acceptFriendRequest = acceptFriendRequest;
+        window.declineFriendRequest = declineFriendRequest;
+
+
+        // --- Global Chat Functions ---
+
+        /** Renders a single message bubble. */
+        const renderMessage = (msg) => {
+            const isSelf = msg.userId === userId;
+            const alignClass = isSelf ? 'self' : 'other';
+            const username = isSelf ? 'أنا' : msg.username;
+            const container = document.getElementById('messages-container');
+            const messageEl = document.createElement('div');
+            
+            // Format timestamp (if available)
+            const time = msg.timestamp ? new Date(msg.timestamp.toDate()).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' }) : 'الآن';
+
+            messageEl.className = `flex flex-col ${isSelf ? 'items-end' : 'items-start'} w-full`;
+            messageEl.innerHTML = `
+                <span class="text-xs ${isSelf ? 'text-gray-400' : 'text-gray-300'} mb-1">${username} (${time})</span>
+                <div class="message-bubble ${alignClass} shadow-lg">
+                    ${msg.text}
+                </div>
+            `;
+            container.appendChild(messageEl);
+            container.scrollTop = container.scrollHeight; // Scroll to bottom
+        };
+
+        /** Sets up real-time listener for global chat messages. */
+        const setupGlobalChatListener = () => {
+            if (!db) return;
+            const messagesRef = getGlobalCollectionRef();
+            const messagesQuery = query(messagesRef, orderBy('timestamp', 'asc'));
+
+            showLoading('messages-container');
+
+            onSnapshot(messagesQuery, (snapshot) => {
+                const messagesContainer = document.getElementById('messages-container');
+                const fragment = document.createDocumentFragment();
+                let shouldScroll = false;
+
+                // Check if the user is already at the bottom before clearing
+                if (messagesContainer.scrollHeight - messagesContainer.scrollTop <= messagesContainer.clientHeight + 50) {
+                    shouldScroll = true;
+                }
+                
+                // Clear the container
+                messagesContainer.innerHTML = '';
+
+                snapshot.docs.forEach(doc => {
+                    const msg = doc.data();
+                    const isSelf = msg.userId === userId;
+                    const alignClass = isSelf ? 'self' : 'other';
+                    const username = isSelf ? 'أنا' : msg.username;
+                    
+                    // Format timestamp
+                    const time = msg.timestamp ? new Date(msg.timestamp.toDate()).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' }) : 'الآن';
+
+                    const messageEl = document.createElement('div');
+                    messageEl.className = `flex flex-col ${isSelf ? 'items-end' : 'items-start'} w-full`;
+                    messageEl.innerHTML = `
+                        <span class="text-xs ${isSelf ? 'text-gray-400' : 'text-gray-300'} mb-1">${username} (${time})</span>
+                        <div class="message-bubble ${alignClass} shadow-lg">
+                            ${msg.text}
+                        </div>
+                    `;
+                    fragment.appendChild(messageEl);
+                });
+                
+                messagesContainer.appendChild(fragment);
+
+                // Scroll to bottom only if the user was near the bottom
+                if (shouldScroll) {
+                    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                }
+                
+                hideLoading('messages-container', ''); // Hide loading if successful
+                document.getElementById('messages-container-wrapper').classList.remove('hidden');
+
+
+            }, (error) => {
+                console.error("Global Chat Snapshot Error:", error);
+                displayMessage("فشل في تحميل الدردشة العامة في الوقت الفعلي.", true);
+                hideLoading('messages-container', '<p class="text-red-400 text-center py-4">خطأ في تحميل الرسائل.</p>');
+            });
+        };
+        
+        /** Sends a message to the currently active chat (Global or Private). */
+        window.sendMessage = async () => {
+            const inputElement = document.getElementById('message-input-field');
+            const messageText = inputElement.value.trim();
+            const activeChatType = document.getElementById('messages-container').dataset.chatType;
+            const activeChatId = document.getElementById('messages-container').dataset.chatId;
+
+            if (messageText === '' || !userId) return;
+
+            inputElement.value = ''; // Clear input immediately
+            
+            try {
+                let collectionRef;
+                
+                // Determine the correct collection based on active chat
+                if (activeChatType === 'global') {
+                    collectionRef = getGlobalCollectionRef();
+                } else if (activeChatType === 'private' && activeChatId) {
+                    collectionRef = getChatCollectionRef(userId, activeChatId);
+                } else {
+                    displayMessage("خطأ: لا يوجد غرفة دردشة نشطة.", true);
+                    return;
+                }
+
+                await addDoc(collectionRef, {
+                    text: messageText,
+                    userId: userId,
+                    username: userProfile.username,
+                    timestamp: serverTimestamp()
+                });
+
+                log(`Message sent to ${activeChatType} chat.`);
+
+            } catch (e) {
+                console.error("Error sending message:", e);
+                displayMessage("فشل في إرسال الرسالة.", true);
+            }
+        };
+
+        // --- Private Chat Functions ---
+
+        let unsubscribePrivateChat = null; // Stores the listener cleanup function
+
+        /** Starts a private chat with a friend. */
+        window.startPrivateChat = (friendId, friendUsername) => {
+            if (!userId) {
+                displayMessage("يجب تسجيل الدخول لبدء دردشة خاصة.", true);
+                return;
+            }
+            
+            // 1. Clean up previous listener if exists
+            if (unsubscribePrivateChat) {
+                unsubscribePrivateChat();
+                unsubscribePrivateChat = null;
+            }
+
+            // 2. Update UI for Private Chat
+            const messagesContainer = document.getElementById('messages-container');
+            messagesContainer.innerHTML = ''; // Clear old messages
+            messagesContainer.dataset.chatType = 'private';
+            messagesContainer.dataset.chatId = friendId;
+            
+            // Update Header
+            document.getElementById('current-chat-title').textContent = friendUsername;
+            document.getElementById('message-input-placeholder').placeholder = `اكتب رسالة خاصة إلى ${friendUsername}...`;
+            
+            // Switch to Chat Tab
+            switchTab('messages');
+
+            // 3. Set up new private chat listener
+            const chatRef = getChatCollectionRef(userId, friendId);
+            const chatQuery = query(chatRef, orderBy('timestamp', 'asc'));
+            
+            showLoading('messages-container');
+
+            unsubscribePrivateChat = onSnapshot(chatQuery, (snapshot) => {
+                const fragment = document.createDocumentFragment();
+                const container = document.getElementById('messages-container');
+                container.innerHTML = ''; // Clear on new update
+
+                snapshot.docs.forEach(doc => {
+                    const msg = doc.data();
+                    const isSelf = msg.userId === userId;
+                    const alignClass = isSelf ? 'self' : 'other';
+                    const username = isSelf ? 'أنا' : msg.username;
+                    
+                    const time = msg.timestamp ? new Date(msg.timestamp.toDate()).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' }) : 'الآن';
+
+                    const messageEl = document.createElement('div');
+                    messageEl.className = `flex flex-col ${isSelf ? 'items-end' : 'items-start'} w-full`;
+                    messageEl.innerHTML = `
+                        <span class="text-xs ${isSelf ? 'text-gray-400' : 'text-gray-300'} mb-1">${username} (${time})</span>
+                        <div class="message-bubble ${alignClass} shadow-lg">
+                            ${msg.text}
+                        </div>
+                    `;
+                    fragment.appendChild(messageEl);
+                });
+                
+                container.appendChild(fragment);
+                container.scrollTop = container.scrollHeight; // Scroll to bottom
+                hideLoading('messages-container', ''); // Hide loading if successful
+
+            }, (error) => {
+                console.error("Private Chat Snapshot Error:", error);
+                displayMessage("فشل في تحميل الدردشة الخاصة.", true);
+            });
+        };
+        
+        // --- UI and Tab Management ---
+
+        /** Switches between app tabs (messages, friends, settings). */
+        window.switchTab = (tabName) => {
+            // Hide all tab content
+            document.querySelectorAll('.tab-content').forEach(el => el.classList.add('hidden'));
+            // Remove active state from all buttons
+            document.querySelectorAll('.tab-bar button').forEach(el => el.classList.remove('active'));
+
+            // Show active tab content
+            document.getElementById(`${tabName}-content`).classList.remove('hidden');
+            // Set active button
+            document.getElementById(`tab-button-${tabName}`).classList.add('active');
+
+            // Special handling for chat header title and global chat
+            if (tabName === 'messages') {
+                document.getElementById('current-chat-title').textContent = 'الدردشة العامة (الجميع)';
+                document.getElementById('message-input-placeholder').placeholder = 'اكتب رسالة إلى المجموعة العامة...';
+                
+                // If switching back to global chat, reset private chat state and restart global listener
+                if (document.getElementById('messages-container').dataset.chatType !== 'global') {
+                    if (unsubscribePrivateChat) {
+                        unsubscribePrivateChat(); // Stop private chat listener
+                        unsubscribePrivateChat = null;
+                    }
+                    document.getElementById('messages-container').dataset.chatType = 'global';
+                    document.getElementById('messages-container').dataset.chatId = '';
+                    setupGlobalChatListener(); // Restart global listener
+                }
+            } else if (tabName === 'friends') {
+                // When switching to friends, ensure the list is rendered (it updates via listener, but a manual call ensures initial load)
+                renderFriendsList(); 
+            }
+        };
+
+        /** Sets up all Firestore listeners (only called once after successful auth). */
+        const setupAllListeners = () => {
+            // Start with the default tab (Global Messages)
+            switchTab('messages');
+            // Setup real-time listener for friend requests/list
+            setupFriendListListener();
+        };
+
+        // --- Initial Load ---
+        
+        window.onload = () => {
+            // Start the initialization process
+            initializeFirebase();
+            setupAuthStateListener();
+
+            // Set up input field submission on Enter key
+            document.getElementById('message-input-field').addEventListener('keypress', function(e) {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    window.sendMessage();
+                }
+            });
+        };
+
+    </script>
+</head>
+<body class="antialiased">
+
+    <!-- Global UI Message Box (to replace alerts) -->
+    <div id="ui-message-box" class="fixed top-0 left-1/2 transform -translate-x-1/2 mt-4 p-3 rounded-xl shadow-lg transition-all duration-300 opacity-0 pointer-events-none text-sm" role="alert">
+        <span id="ui-message-text"></span>
+    </div>
+    
+    <!-- Loading Screen -->
+    <div id="loading-screen" class="fixed inset-0 bg-[#1a1a2e] flex flex-col justify-center items-center z-50">
+        <div class="spinner"></div>
+        <p class="mt-4 text-xl text-gray-300">جارٍ تهيئة تطبيق همسة...</p>
+    </div>
+
+    <!-- Main App Container -->
+    <div id="main-app" class="chat-container hidden">
+
+        <!-- Header -->
+        <header class="header p-4 flex justify-between items-center text-white">
+            <h1 id="current-chat-title" class="text-2xl font-bold">الدردشة العامة (الجميع)</h1>
+            <div class="flex items-center space-x-2 space-x-reverse text-sm text-gray-400">
+                <span>ID:</span>
+                <span id="user-id-display" class="font-mono text-xs bg-[#16213e] p-1 rounded-md">...</span>
+            </div>
+        </header>
+
+        <!-- Tab Bar -->
+        <div class="tab-bar flex justify-around p-2 bg-[#16213e] border-b border-[#0f3460]">
+            <button id="tab-button-messages" onclick="switchTab('messages')" class="flex-1 py-2 font-semibold active flex items-center justify-center space-x-1 space-x-reverse">
+                <i data-lucide="message-circle" class="w-5 h-5"></i>
+                <span>الرسائل</span>
+            </button>
+            <button id="tab-button-friends" onclick="switchTab('friends')" class="flex-1 py-2 font-semibold flex items-center justify-center space-x-1 space-x-reverse">
+                <i data-lucide="users" class="w-5 h-5"></i>
+                <span>الأصدقاء</span>
+            </button>
+            <button id="tab-button-settings" onclick="switchTab('settings')" class="flex-1 py-2 font-semibold flex items-center justify-center space-x-1 space-x-reverse">
+                <i data-lucide="settings" class="w-5 h-5"></i>
+                <span>الإعدادات</span>
+            </button>
+        </div>
+
+        <!-- --- Tab Contents --- -->
+        <main class="flex-grow overflow-hidden relative">
+
+            <!-- Messages/Chat Content -->
+            <div id="messages-content" class="tab-content flex flex-col h-full">
+                <!-- Chat Area -->
+                <div id="messages-container-wrapper" class="flex-grow p-4 overflow-y-auto chat-area flex flex-col space-y-3">
+                    <div id="messages-container" data-chat-type="global" data-chat-id="" class="flex-grow flex flex-col p-2 space-y-3 overflow-y-auto">
+                        <!-- Messages will be rendered here -->
+                        <div class="spinner mx-auto my-4"></div>
+                    </div>
+                </div>
+
+                <!-- Input Field -->
+                <div class="p-3 bg-[#16213e] border-t border-[#0f3460]">
+                    <div class="flex items-center space-x-2 space-x-reverse">
+                        <input type="text" id="message-input-field" class="message-input flex-grow" placeholder="اكتب رسالة إلى المجموعة العامة..." autocomplete="off">
+                        <button onclick="sendMessage()" class="bg-[#99ffff] text-[#16213e] p-3 rounded-full shadow-lg hover:bg-opacity-90 transition duration-150 transform hover:scale-105">
+                            <i data-lucide="send" class="w-5 h-5 transform -rotate-45"></i>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Friends Content -->
+            <div id="friends-content" class="tab-content hidden p-4 overflow-y-auto h-full">
+                <h2 class="text-xl font-bold mb-4 text-white border-b border-gray-700 pb-2">إدارة الأصدقاء</h2>
+                
+                <!-- Add Friend Section -->
+                <div class="bg-[#1a2a4b] p-4 rounded-xl shadow-inner mb-6">
+                    <h3 class="text-lg font-semibold mb-3">إضافة صديق جديد (بواسطة User ID)</h3>
+                    <div class="flex items-center space-x-2 space-x-reverse">
+                        <input type="text" id="add-friend-input" class="message-input flex-grow placeholder:text-gray-500" placeholder="الصق User ID الصديق هنا..." autocomplete="off">
+                        <button onclick="sendFriendRequest()" class="bg-green-500 text-white p-2 rounded-full shadow-lg hover:bg-green-600 transition duration-150 transform hover:scale-105">
+                            <i data-lucide="user-plus" class="w-6 h-6"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Received Requests -->
+                <div id="requests-received-container" class="mb-6 border-b border-gray-700 pb-4">
+                    <!-- Requests will be rendered here -->
+                </div>
+                
+                <!-- Friends List -->
+                <h3 class="text-lg font-semibold text-blue-400 mb-3 border-b border-blue-800 pb-1">قائمة الأصدقاء</h3>
+                <div id="friends-list-container">
+                    <!-- Friends will be rendered here -->
+                </div>
+                
+            </div>
+
+            <!-- Settings Content -->
+            <div id="settings-content" class="tab-content hidden p-4 overflow-y-auto h-full">
+                <h2 class="text-xl font-bold mb-4 text-white border-b border-gray-700 pb-2">الإعدادات</h2>
+                
+                <!-- Profile Section -->
+                <div class="bg-[#1a2a4b] p-4 rounded-xl shadow-inner mb-6">
+                    <h3 class="text-lg font-semibold mb-3 text-yellow-300">ملف المستخدم</h3>
+                    
+                    <div class="mb-4">
+                        <label class="block text-sm font-medium text-gray-400 mb-1">معرّف المستخدم (User ID)</label>
+                        <p id="user-id-profile-field" class="font-mono text-xs bg-[#0f3460] p-2 rounded-lg break-all">...جارٍ التحميل...</p>
+                        <p class="text-xs text-gray-500 mt-1">شارك هذا المعرّف لإضافة الأصدقاء.</p>
+                    </div>
+
+                    <div class="mb-4">
+                        <label for="current-username-display" class="block text-sm font-medium text-gray-400 mb-1">الاسم المستعار الحالي</label>
+                        <p id="current-username-display" class="text-lg font-bold text-white">جارٍ التحميل...</p>
+                    </div>
+
+                    <h4 class="text-md font-semibold mt-6 mb-2">تغيير الاسم المستعار</h4>
+                    <div class="flex items-center space-x-2 space-x-reverse">
+                        <input type="text" id="new-username-input" class="message-input flex-grow placeholder:text-gray-500" placeholder="أدخل الاسم الجديد هنا..." autocomplete="off">
+                        <button onclick="saveUsername()" class="bg-blue-500 text-white p-3 rounded-xl shadow-lg hover:bg-blue-600 transition duration-150">
+                            حفظ
+                        </button>
+                    </div>
+                </div>
+                
+            </div>
+
+        </main>
+        <!-- Lucide Icons initialization -->
+        <script>
+            lucide.createIcons();
+        </script>
+    </div>
+
+</body>
+</html>
+
